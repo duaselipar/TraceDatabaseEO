@@ -1,3 +1,8 @@
+using System;
+using System.Text;          
+using System.Windows.Forms;
+
+
 namespace TraceDatabase
 {
     internal static class Program
@@ -8,6 +13,7 @@ namespace TraceDatabase
         [STAThread]
         static void Main()
         {
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
             // To customize application configuration such as set high DPI settings or default font,
             // see https://aka.ms/applicationconfiguration.
             ApplicationConfiguration.Initialize();

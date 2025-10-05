@@ -6,6 +6,8 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using MySql.Data.MySqlClient; // MySql.Data.dll 8.0.23.0
+using System.Globalization;   // untuk Invariant
+
 
 namespace TraceDatabase
 {
@@ -19,6 +21,8 @@ namespace TraceDatabase
         {
             InitializeComponent();
             WireHandlers();
+            ApplyMonoCjkFont();
+
         }
 
         private void WireHandlers()
@@ -47,13 +51,14 @@ namespace TraceDatabase
                 UserID = user,
                 Password = pass,
                 SslMode = MySqlSslMode.None,
-                CharacterSet = "utf8mb4",
+                CharacterSet = UseGbk ? "gbk" : "utf8mb4",   // <-- di sini
                 AllowPublicKeyRetrieval = true
             };
             if (!string.IsNullOrWhiteSpace(db))
                 csb.Database = db;
             return csb.ConnectionString;
         }
+
 
         private void SetUiStates(bool connected, bool dbSelected)
         {
@@ -110,6 +115,7 @@ namespace TraceDatabase
                 _conn?.Dispose();
                 _conn = new MySqlConnection(BuildConnStr(_host, _user, _pass));
                 _conn.Open();
+                InitSessionEncoding(); // <-- tambah baris ni
 
                 using var cmd = _conn.CreateCommand();
                 cmd.CommandText = "SHOW DATABASES";
@@ -154,6 +160,7 @@ namespace TraceDatabase
                 _conn.Dispose();
                 _conn = new MySqlConnection(BuildConnStr(_host, _user, _pass, db));
                 _conn.Open();
+                InitSessionEncoding(); // <-- tambah baris ni
 
                 _selectedDb = db;
                 SetUiStates(true, true);
@@ -361,16 +368,33 @@ namespace TraceDatabase
 
         private Dictionary<string, object> GetRowById(string table, string key, long id)
         {
-            using var cmd = _conn.CreateCommand();
-            cmd.CommandText = $"SELECT * FROM `{table}` WHERE `{key}`=@id LIMIT 1";
-            cmd.Parameters.AddWithValue("@id", id);
-            using var rd = cmd.ExecuteReader();
-            if (!rd.Read()) return null;
-            var dict = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < rd.FieldCount; i++)
-                dict[rd.GetName(i)] = rd.IsDBNull(i) ? null : rd.GetValue(i);
-            return dict;
+            var cols = GetColumnsWithType(table);
+
+            // bina SELECT list: text columns => CONVERT(CAST(col AS BINARY) USING gbk)
+            var exprs = cols.Select(c =>
+            {
+                string col = "`" + c.Name + "`";
+                if (IsTextualType((c.Type ?? "").ToLowerInvariant()))
+                    return "CONVERT(CAST(" + col + " AS BINARY) USING gbk) AS " + col;
+                return col;
+            });
+            string selectList = string.Join(", ", exprs);
+
+            using (var cmd = _conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT " + selectList + " FROM `" + table + "` WHERE `" + key + "`=@id LIMIT 1";
+                cmd.Parameters.AddWithValue("@id", id);
+                using (var rd = cmd.ExecuteReader())
+                {
+                    if (!rd.Read()) return null;
+                    var dict = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < rd.FieldCount; i++)
+                        dict[rd.GetName(i)] = rd.IsDBNull(i) ? null : rd.GetValue(i);
+                    return dict;
+                }
+            }
         }
+
 
         // ===== SQL builders =====
 
@@ -407,15 +431,18 @@ namespace TraceDatabase
                 case TypeCode.Decimal:
                 case TypeCode.Double:
                 case TypeCode.Single:
-                    return Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture);
+                    return Convert.ToString(v, CultureInfo.InvariantCulture);
                 case TypeCode.DateTime:
-                    return $"'{((DateTime)v).ToString("yyyy-MM-dd HH:mm:ss")}'";
+                    return "'" + ((DateTime)v).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + "'";
                 default:
-                    var s = v.ToString() ?? "";
+                    string s = v.ToString() ?? "";
+                    // kekalkan CJK; escape asas
                     s = s.Replace("\\", "\\\\").Replace("'", "\\'");
-                    return $"'{s}'";
+                    return "'" + s + "'";
             }
         }
+
+       
 
         // === misc helpers ===
         private string GetTypeAsFourDigits(Dictionary<string, object> row, string key)
@@ -431,5 +458,93 @@ namespace TraceDatabase
 
         private IEnumerable<string> SplitWs(string input)
             => (input ?? "").Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+
+
+        private bool UseGbk
+        {
+            get
+            {
+                var chk = this.Controls.Find("chkUseGbk", true).FirstOrDefault() as CheckBox;
+                return chk != null && chk.Checked;
+            }
+        }
+
+        private void InitSessionEncoding()
+        {
+            try
+            {
+                using var cmd = _conn.CreateCommand();
+                cmd.CommandText = UseGbk ? "SET NAMES gbk" : "SET NAMES utf8mb4";
+                cmd.ExecuteNonQuery();
+
+                // Optional (kadang berguna pada tools lama)
+                try
+                {
+                    cmd.CommandText = UseGbk ? "SET character_set_results=gbk" : "SET character_set_results=utf8mb4";
+                    cmd.ExecuteNonQuery();
+                }
+                catch { /* ignore */ }
+            }
+            catch
+            {
+                // fallback ke utf8mb4 kalau gbk tak tersedia
+                try { using var cmd = _conn.CreateCommand(); cmd.CommandText = "SET NAMES utf8mb4"; cmd.ExecuteNonQuery(); } catch { }
+            }
+        }
+
+        // di MainForm.cs (atas GetColumns / DB helpers)
+        private List<(string Name, string Type)> GetColumnsWithType(string table)
+        {
+            var list = new List<(string, string)>();
+            using (var cmd = _conn.CreateCommand())
+            {
+                cmd.CommandText = "SHOW COLUMNS FROM `" + table + "`";
+                using (var rd = cmd.ExecuteReader())
+                {
+                    while (rd.Read())
+                    {
+                        string name = rd.GetString(0); // Field
+                        string type = rd.GetString(1); // Type e.g. varchar(255)
+                        list.Add((name, type));
+                    }
+                }
+            }
+            return list;
+        }
+
+        private static bool IsTextualType(string mysqlTypeLower)
+        {
+            // cukup untuk cq_action/cq_task (EO)
+            return mysqlTypeLower.Contains("char") || mysqlTypeLower.Contains("text");
+        }
+
+        private void ApplyMonoCjkFont()
+        {
+            // Matikan auto-fallback supaya tak campur-campur font
+            rtbOutput.LanguageOption &= ~RichTextBoxLanguageOptions.DualFont;
+            rtbOutput.LanguageOption &= ~RichTextBoxLanguageOptions.AutoFont;
+            rtbOutput.LanguageOption &= ~RichTextBoxLanguageOptions.AutoFontSizeAdjust;
+
+            // Editor feel
+            rtbOutput.WordWrap = false;
+            rtbOutput.ScrollBars = RichTextBoxScrollBars.Both;
+            rtbOutput.DetectUrls = false;
+
+            // Cuba pilih font mono CJK terbaik yang ada di mesin
+            var candidates = new[] {
+        "SimSun",                 // fixed-pitch CN (ok)
+    };
+
+            foreach (var name in candidates)
+            {
+                try
+                {
+                    using var t = new System.Drawing.Font(name, 10f);
+                    if (t.Name == name) { rtbOutput.Font = new System.Drawing.Font(name, 10f); return; }
+                }
+                catch { /* try next */ }
+            }
+        }
+
     }
 }
